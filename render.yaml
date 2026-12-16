@@ -1,0 +1,55 @@
+# Render Blueprint: one Docker web service plus a managed PostgreSQL database.
+# Secrets use sync:false, so Render asks for them in the dashboard. They are never stored in this file.
+# A persistent disk needs a paid instance type (starter or above).
+databases:
+  - name: blockpages-db
+    plan: basic-256mb
+    databaseName: blockpages
+    user: blockpages
+
+services:
+  - type: web
+    name: block-pages-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    # Migrations, then the idempotent seed, then the server.
+    dockerCommand: sh -c "node dist/db/migrate.js && node dist/db/seed.js && exec node dist/server.js"
+    disk:
+      name: uploads
+      mountPath: /data/uploads
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: blockpages-db
+          property: connectionString
+      - key: UPLOAD_DIR
+        value: /data/uploads
+      # Render terminates HTTPS in front of the service, so trust one proxy hop.
+      - key: TRUST_PROXY
+        value: "true"
+      - key: ENABLE_SSE
+        value: "true"
+      - key: JWT_SECRET
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SEED_ADMIN_EMAIL
+        sync: false
+      - key: SEED_ADMIN_PASSWORD
+        sync: false
+      - key: SEED_USER_EMAIL
+        sync: false
+      - key: SEED_USER_PASSWORD
+        sync: false
+      - key: SEED_USER2_EMAIL
+        sync: false
+      - key: SEED_USER2_PASSWORD
+        sync: false
+      - key: SEED_PENDING_EMAIL
+        sync: false
+      - key: SEED_PENDING_PASSWORD
+        sync: false

@@ -1,0 +1,1241 @@
+openapi: 3.0.3
+info:
+  title: Block Pages API
+  version: 1.0.0
+  description: |
+    REST API of Block Pages, a Notion-style backend. Users own **pages**, a page holds a tree of typed
+    **blocks** (`heading`, `text`, `post`, `image`, `checklist`, `toggle`), and pages can be shared with other
+    users or published to anonymous readers.
+
+    ## Authentication
+
+    1. Log in with `POST /auth/login` and read `token` from the response.
+    2. Send it on every protected request as `Authorization: Bearer <token>`. In Swagger UI press **Authorize**
+       and paste the token. Tokens last 24 hours.
+    3. The server reads the role and status of the user from the database on every request, so a token stops
+       working as soon as the account is deleted or set back to `pending`.
+
+    Server-Sent Events cannot carry an `Authorization` header in browsers. `GET /pages/{pageId}/events` therefore
+    also accepts the token in the `access_token` query parameter.
+
+    ### Seeded test accounts
+
+    The seed script (`npm run seed`, or automatically with `docker compose up`) creates these accounts. The
+    credentials come from the `SEED_*` environment variables. With the sample values of `.env.example`:
+
+    | Account | Email | Password | Role | Status |
+    |---|---|---|---|---|
+    | Super Admin | `admin@example.com` | `ChangeMe-Admin-1` | `super_admin` | `active` |
+    | General User | `user@example.com` | `ChangeMe-User-1` | `general_user` | `active` |
+    | Second user | `user2@example.com` | `ChangeMe-User2-1` | `general_user` | `active` |
+    | Pending user | `pending@example.com` | `ChangeMe-Pending-1` | `general_user` | `pending` (login answers 403) |
+
+    The deployed environment uses the credentials listed in the delivery message. The General User owns a sample
+    page with one block of each type, shared with the second user as `editor`.
+
+    ## Conventions
+
+    * **Errors** always have the shape `{ status, code, message, details? }`. Validation errors list
+      `details: [{ field, rule }]`. A version conflict (409) also carries `current` and `currentVersion`.
+    * **Not found versus forbidden.** A user without read permission on a page gets `404`, so its existence is not
+      disclosed. A user who can read but lacks the capability gets `403`.
+    * **Pagination.** List endpoints take `page` (from 1) and `limit` (default 20, maximum 100) and return
+      `{ items, total, page, limit, totalPages }`.
+    * **Optimistic locking.** Updates and moves must send the `version` the client last saw. A stale version gives
+      `409`, a missing one `428`.
+    * **Ordering.** Siblings are ordered by `positionKey` (byte-wise). Clients never send keys. They send a
+      `placement`: `top`, `after` a block, or `inside` a toggle.
+    * **Text is plain text.** Stored block text is returned unchanged and is never HTML-escaped by the server.
+      Clients that render it must treat it as plain text, or escape it, before putting it into a document.
+      Search snippets mark matches with `[[` and `]]`, not with HTML.
+
+servers:
+  - url: /api
+    description: This server
+
+tags:
+  - name: Health
+  - name: Auth
+  - name: Users
+    description: Super Admin only
+  - name: Pages
+  - name: Sharing
+  - name: Public
+  - name: Blocks
+  - name: Uploads
+  - name: Search
+  - name: Notifications
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Health check
+      description: Returns 200 when the API can reach the database.
+      security: []
+      responses:
+        '200':
+          description: Database reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register an account
+      description: Creates a `general_user` with status `pending`. A Super Admin must activate it before login works.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+            example: { username: alice, email: alice@example.com, password: a-long-password }
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409':
+          description: Email already registered (case-insensitive)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      description: |
+        Returns a JWT. Unknown email and wrong password give the same 401. A correct password on a `pending`
+        account gives 403. More than `LOGIN_RATE_LIMIT` failed attempts per source address in 15 minutes give 429.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+            example: { email: user@example.com, password: ChangeMe-User-1 }
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 'Account is pending activation (`code: ACCOUNT_PENDING`)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user
+      responses:
+        '200':
+          description: The authenticated user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /users:
+    get:
+      tags: [Users]
+      summary: List users
+      description: Super Admin only. Optional filter by activation status.
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending, active] }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: A page of users
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Pagination'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /users/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    patch:
+      tags: [Users]
+      summary: Edit a user
+      description: |
+        Super Admin only. Same validation as registration. A Super Admin cannot set their own status to `pending`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateUserRequest' }
+            example: { username: renamed, role: general_user }
+      responses:
+        '200':
+          description: The updated user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      tags: [Users]
+      summary: Delete a user
+      description: |
+        Super Admin only. Removes the pages the user owns (with blocks and history) and the user's shares. History
+        entries written by the user on other pages stay, with the stored username. A Super Admin cannot delete
+        themselves (400).
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /users/{userId}/activate:
+    post:
+      tags: [Users]
+      summary: Activate a user
+      description: Super Admin only. Sets the status to `active`.
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '200':
+          description: The activated user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages:
+    post:
+      tags: [Pages]
+      summary: Create a page
+      description: The requester becomes the owner. The page starts empty, unpublished and unshared.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TitleRequest' }
+            example: { title: Meeting notes }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Page' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    get:
+      tags: [Pages]
+      summary: List accessible pages
+      description: |
+        Pages the requester owns or has a share on (all pages for a Super Admin), newest update first. Each item
+        carries the requester's role. The block tree is not included.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: A page of pages
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Pagination'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/PageListItem' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /pages/{pageId}:
+    parameters:
+      - $ref: '#/components/parameters/PageId'
+    get:
+      tags: [Pages]
+      summary: Get a page with its block tree
+      description: Non-deleted blocks only, nested through `children`, siblings in order.
+      responses:
+        '200':
+          description: The page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageWithTree' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Pages]
+      summary: Rename a page
+      description: Requires edit permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TitleRequest' }
+      responses:
+        '200':
+          description: The renamed page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Page' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Pages]
+      summary: Delete a page
+      description: Owner or Super Admin. Removes blocks, history and shares in one transaction.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages/{pageId}/shares:
+    parameters:
+      - $ref: '#/components/parameters/PageId'
+    get:
+      tags: [Sharing]
+      summary: List collaborators
+      description: Owner or Super Admin.
+      responses:
+        '200':
+          description: Collaborators with their roles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Share' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages/{pageId}/shares/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/PageId'
+      - $ref: '#/components/parameters/UserId'
+    put:
+      tags: [Sharing]
+      summary: Grant or change access
+      description: |
+        Owner or Super Admin. The target must be an existing, active user other than the owner (otherwise 400).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [editor, viewer] }
+            example: { role: editor }
+      responses:
+        '200':
+          description: The share
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Share' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Sharing]
+      summary: Revoke access
+      description: Takes effect on the next request, including search. Open event streams of that user close.
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages/{pageId}/publish:
+    put:
+      tags: [Sharing]
+      summary: Publish or unpublish a page
+      description: Owner or Super Admin. A published page is readable by anyone through `/public/pages/{pageId}`.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [published]
+              properties:
+                published: { type: boolean }
+            example: { published: true }
+      responses:
+        '200':
+          description: The page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Page' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /public/pages/{pageId}:
+    get:
+      tags: [Public]
+      summary: Read a published page
+      description: |
+        No authentication. 404 for a page that does not exist or is not published. The response has no owner,
+        sharing list, history, deleted blocks or email addresses.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+      responses:
+        '200':
+          description: The published page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicPage' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages/{pageId}/blocks:
+    post:
+      tags: [Blocks]
+      summary: Create a block
+      description: |
+        Requires edit permission. `placement` is optional: omitted appends to the end of the top level, `top`
+        inserts first, `after` inserts after a block (same parent), `inside` inserts as first child of a toggle.
+        Toggles nest at most 3 levels deep (422 otherwise). Image blocks reference an uploaded image by `imageId`;
+        the server derives `url`. Post blocks get `authorName` and `createdAt` from the server.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateBlockRequest' }
+            examples:
+              heading:
+                summary: Heading
+                value: { type: heading, data: { level: 1, text: Project plan } }
+              text:
+                summary: Text
+                value: { type: text, data: { text: Plain paragraph text. } }
+              post:
+                summary: Post
+                value:
+                  type: post
+                  data: { title: Release notes, body: What changed in this version., tags: [release, notes] }
+              image:
+                summary: Image (upload the file first)
+                value:
+                  type: image
+                  data: { imageId: 3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90, alt: Team photo, caption: Offsite 2025 }
+              checklist:
+                summary: Checklist
+                value:
+                  type: checklist
+                  data:
+                    items:
+                      - { text: Write the spec, done: true }
+                      - { text: Review the spec, done: false }
+              toggle:
+                summary: Toggle
+                value: { type: toggle, data: { title: Details, collapsed: false } }
+              afterBlock:
+                summary: Text placed after another block
+                value:
+                  type: text
+                  data: { text: Inserted after }
+                  placement: { type: after, referenceBlockId: 3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90 }
+              insideToggle:
+                summary: Text placed inside a toggle
+                value:
+                  type: text
+                  data: { text: Nested text }
+                  placement: { type: inside, referenceBlockId: 3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90 }
+      responses:
+        '201':
+          description: Created, at version 1
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Block' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /pages/{pageId}/blocks/deleted:
+    get:
+      tags: [Blocks]
+      summary: List deleted blocks that can still be restored
+      description: Requires edit permission. Blocks deleted within the last 7 days.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+      responses:
+        '200':
+          description: Deleted blocks
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DeletedBlock' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /blocks/{blockId}:
+    parameters:
+      - $ref: '#/components/parameters/BlockId'
+    get:
+      tags: [Blocks]
+      summary: Get one block
+      description: Permission is that of the block's page.
+      responses:
+        '200':
+          description: The block
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Block' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Blocks]
+      summary: Update a block's data
+      description: |
+        Requires edit permission. Only `data` and `version` are accepted. The block type cannot change (400 when
+        `type` is sent). A missing `version` gives 428 and a stale one gives 409 with the current block. The
+        author and creation date of a post are kept.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateBlockRequest' }
+            example: { data: { text: Edited text }, version: 1 }
+      responses:
+        '200':
+          description: The updated block, with the version raised by 1
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Block' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VersionConflict' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+    delete:
+      tags: [Blocks]
+      summary: Soft-delete a block and its descendants
+      description: Requires edit permission. The subtree can be restored for 7 days.
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeleteResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /blocks/{blockId}/move:
+    post:
+      tags: [Blocks]
+      summary: Move a block
+      description: |
+        Requires edit permission on the source page and, for a move to another page, on the target page. The block
+        takes its descendants along. Only the moved block's own position changes. A move into the block itself or
+        one of its descendants gives 422, as does exceeding 3 toggle levels. `inside` needs a toggle reference (400).
+      parameters:
+        - $ref: '#/components/parameters/BlockId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MoveBlockRequest' }
+            examples:
+              reorder:
+                summary: Move to the top of the page
+                value: { version: 1, placement: { type: top } }
+              intoToggle:
+                summary: Move into a toggle
+                value: { version: 2, placement: { type: inside, referenceBlockId: 3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90 } }
+              otherPage:
+                summary: Move to another page, after a block
+                value:
+                  version: 1
+                  targetPageId: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                  placement: { type: after, referenceBlockId: 3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90 }
+      responses:
+        '200':
+          description: The moved block, with the version raised by 1
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Block' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/VersionConflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '428': { $ref: '#/components/responses/VersionRequired' }
+
+  /blocks/{blockId}/restore:
+    post:
+      tags: [Blocks]
+      summary: Restore a deleted block
+      description: |
+        Requires edit permission. Restores the block and the descendants deleted by the same action, at the original
+        place. 410 after 7 days, 409 (`PARENT_DELETED`) while the parent block is still deleted.
+      parameters:
+        - $ref: '#/components/parameters/BlockId'
+      responses:
+        '200':
+          description: The restored block
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Block' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: The parent block is deleted; restore it first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '410':
+          description: The 7-day restore window has elapsed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /blocks/{blockId}/history:
+    get:
+      tags: [Blocks]
+      summary: Edit history of a block
+      description: |
+        Read permission on the page. Newest first. History is append-only: no endpoint changes or deletes entries.
+      parameters:
+        - $ref: '#/components/parameters/BlockId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: A page of history entries
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Pagination'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/HistoryEntry' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages/{pageId}/uploads:
+    post:
+      tags: [Uploads]
+      summary: Upload an image
+      description: |
+        Requires edit permission on the page. Multipart field `file`. JPEG, PNG or WebP up to 5 MB. The type is
+        decided from the file content, and the declared content type and extension must agree with it.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413':
+          description: File larger than 5 MB
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '415':
+          description: Not a JPEG, PNG or WebP image, or the declared type does not match the content
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /uploads/{uploadId}:
+    get:
+      tags: [Uploads]
+      summary: Download an image
+      description: |
+        Anonymous requests work only for images used by a non-deleted block of a published page. Authenticated
+        requests work for a Super Admin, the uploader, or a user who can read a page that uses the image.
+        Everything else is 404.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - name: uploadId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 'The image bytes, with `X-Content-Type-Options: nosniff`'
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /search:
+    get:
+      tags: [Search]
+      summary: Full-text search
+      description: |
+        Searches heading text, text, post title, body and tags, image alt text and caption, checklist item text and
+        toggle titles in the pages the requester can read. Deleted blocks are excluded. Thai text is word-segmented
+        on both sides, so Thai queries match Thai words. The query is 1 to 200 characters (400 otherwise).
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: pageId
+          in: query
+          description: Restrict results to one page. 404 when the requester cannot read it.
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: A page of results, best match first
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Pagination'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/SearchResult' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /pages/{pageId}/events:
+    get:
+      tags: [Notifications]
+      summary: Subscribe to page changes (Server-Sent Events)
+      description: |
+        Optional feature, enabled by `ENABLE_SSE` (the route does not exist when disabled). Requires read permission
+        (404 otherwise, and no stream opens). The stream sends one event per block change by other users:
+        `create`, `update`, `move`, `delete` or `restore`. The data holds identifiers and metadata only
+        (`kind`, `pageId`, `blockId`, `version`, `editor`, `at`), never block content. A comment line `: ping` is sent
+        at most every 30 seconds. The stream closes when the user's access is revoked or the page is deleted.
+
+        Browsers' `EventSource` cannot set headers, so the token may be passed as `?access_token=<jwt>`.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+        - name: access_token
+          in: query
+          description: JWT, for clients that cannot send an Authorization header
+          schema: { type: string }
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                event: update
+                data: {"kind":"update","pageId":"7c9e6679-7425-40de-944b-e07fc1f90ae7","blockId":"3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90","version":2,"editor":"alice","at":"2025-01-01T12:00:00.000Z"}
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token from `POST /auth/login`
+
+  parameters:
+    PageId:
+      name: pageId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    BlockId:
+      name: blockId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      description: Page number, starting at 1
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      description: Items per page
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    ValidationError:
+      description: Invalid request. `details` names each invalid field and the violated rule. A malformed identifier in the path is also 400.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            status: 400
+            code: VALIDATION_ERROR
+            message: Validation failed
+            details: [{ field: data.level, rule: must be an integer between 1 and 3 }]
+    Unauthorized:
+      description: Missing, invalid or expired token, or the account is pending or deleted
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { status: 401, code: UNAUTHORIZED, message: Authentication required }
+    Forbidden:
+      description: The requester can read the resource but lacks the needed capability
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { status: 403, code: FORBIDDEN, message: You do not have permission to perform this action }
+    NotFound:
+      description: The resource does not exist, or the requester has no read permission on it
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { status: 404, code: NOT_FOUND, message: Page not found }
+    VersionConflict:
+      description: The submitted `version` is not the stored one. `current` holds the block as stored.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Error'
+              - type: object
+                properties:
+                  current: { $ref: '#/components/schemas/Block' }
+                  currentVersion: { type: integer }
+    VersionRequired:
+      description: The `version` field is missing
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { status: 428, code: VERSION_REQUIRED, message: The version field is required }
+    Unprocessable:
+      description: A toggle would be nested deeper than 3 levels, or a block would move into itself or its own descendant
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: Too many failed login attempts
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: The database cannot be reached
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [status, code, message]
+      properties:
+        status: { type: integer, example: 400 }
+        code: { type: string, example: VALIDATION_ERROR }
+        message: { type: string }
+        details:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              rule: { type: string }
+
+    Pagination:
+      type: object
+      required: [items, total, page, limit, totalPages]
+      properties:
+        items: { type: array, items: {} }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        totalPages: { type: integer }
+
+    User:
+      type: object
+      required: [id, username, email, role, status, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string, minLength: 4, maxLength: 20 }
+        email: { type: string, format: email }
+        role: { type: string, enum: [super_admin, general_user] }
+        status: { type: string, enum: [pending, active] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    RegisterRequest:
+      type: object
+      required: [username, email, password]
+      properties:
+        username: { type: string, minLength: 4, maxLength: 20 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8, maxLength: 72, format: password }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string }
+        password: { type: string, format: password }
+
+    LoginResponse:
+      type: object
+      required: [token, expiresAt, user]
+      properties:
+        token: { type: string }
+        expiresAt: { type: string, format: date-time }
+        user: { $ref: '#/components/schemas/User' }
+
+    UpdateUserRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        username: { type: string, minLength: 4, maxLength: 20 }
+        email: { type: string, format: email }
+        role: { type: string, enum: [super_admin, general_user] }
+        status: { type: string, enum: [pending, active] }
+
+    TitleRequest:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+
+    Page:
+      type: object
+      required: [id, ownerId, title, isPublished, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        ownerId: { type: string, format: uuid }
+        title: { type: string }
+        isPublished: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PageListItem:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            role: { type: string, enum: [admin, owner, editor, viewer] }
+
+    PageWithTree:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            role: { type: string, enum: [admin, owner, editor, viewer] }
+            blocks:
+              type: array
+              items: { $ref: '#/components/schemas/Block' }
+
+    PublicPage:
+      type: object
+      required: [id, title, createdAt, updatedAt, blocks]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        blocks:
+          type: array
+          items: { $ref: '#/components/schemas/Block' }
+
+    Share:
+      type: object
+      required: [userId, username, email, role, createdAt]
+      properties:
+        userId: { type: string, format: uuid }
+        username: { type: string }
+        email: { type: string, format: email }
+        role: { type: string, enum: [editor, viewer] }
+        createdAt: { type: string, format: date-time }
+
+    BlockType:
+      type: string
+      enum: [heading, text, post, image, checklist, toggle]
+
+    HeadingData:
+      type: object
+      required: [level, text]
+      additionalProperties: false
+      properties:
+        level: { type: integer, minimum: 1, maximum: 3 }
+        text: { type: string, maxLength: 200 }
+
+    TextData:
+      type: object
+      required: [text]
+      additionalProperties: false
+      properties:
+        text: { type: string, maxLength: 10000 }
+
+    PostInput:
+      type: object
+      required: [title]
+      description: '`authorName` and `createdAt` are set by the server. They are accepted and ignored if sent.'
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        body: { type: string, maxLength: 10000, default: '' }
+        tags:
+          type: array
+          maxItems: 5
+          items: { type: string, minLength: 1, maxLength: 50 }
+        authorName: { type: string, readOnly: true }
+        createdAt: { type: string, format: date-time, readOnly: true }
+
+    ImageInput:
+      type: object
+      required: [imageId]
+      description: '`url` is derived from `imageId` by the server and ignored if sent.'
+      properties:
+        imageId: { type: string, format: uuid, description: Identifier returned by the upload endpoint }
+        alt: { type: string, maxLength: 500, default: '' }
+        caption: { type: string, maxLength: 1000, default: '' }
+        url: { type: string, readOnly: true }
+
+    ChecklistData:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [text, done]
+            additionalProperties: false
+            properties:
+              text: { type: string, maxLength: 1000 }
+              done: { type: boolean }
+
+    ToggleData:
+      type: object
+      required: [title]
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 200 }
+        collapsed: { type: boolean, default: false }
+
+    Placement:
+      oneOf:
+        - type: object
+          required: [type]
+          additionalProperties: false
+          properties:
+            type: { type: string, enum: [top] }
+        - type: object
+          required: [type, referenceBlockId]
+          additionalProperties: false
+          properties:
+            type: { type: string, enum: [after] }
+            referenceBlockId: { type: string, format: uuid }
+        - type: object
+          required: [type, referenceBlockId]
+          additionalProperties: false
+          description: The reference must be a toggle block.
+          properties:
+            type: { type: string, enum: [inside] }
+            referenceBlockId: { type: string, format: uuid }
+
+    CreateBlockRequest:
+      type: object
+      required: [type, data]
+      additionalProperties: false
+      description: The shape of `data` depends on `type`.
+      properties:
+        type: { $ref: '#/components/schemas/BlockType' }
+        data:
+          oneOf:
+            - $ref: '#/components/schemas/HeadingData'
+            - $ref: '#/components/schemas/TextData'
+            - $ref: '#/components/schemas/PostInput'
+            - $ref: '#/components/schemas/ImageInput'
+            - $ref: '#/components/schemas/ChecklistData'
+            - $ref: '#/components/schemas/ToggleData'
+        placement: { $ref: '#/components/schemas/Placement' }
+
+    UpdateBlockRequest:
+      type: object
+      required: [data, version]
+      additionalProperties: false
+      properties:
+        data:
+          description: Data for the block's existing type. The type cannot change.
+          oneOf:
+            - $ref: '#/components/schemas/HeadingData'
+            - $ref: '#/components/schemas/TextData'
+            - $ref: '#/components/schemas/PostInput'
+            - $ref: '#/components/schemas/ImageInput'
+            - $ref: '#/components/schemas/ChecklistData'
+            - $ref: '#/components/schemas/ToggleData'
+        version: { type: integer, minimum: 1, description: The version the client last saw }
+
+    MoveBlockRequest:
+      type: object
+      required: [version, placement]
+      additionalProperties: false
+      properties:
+        version: { type: integer, minimum: 1 }
+        targetPageId:
+          type: string
+          format: uuid
+          description: Omit to stay on the same page
+        placement: { $ref: '#/components/schemas/Placement' }
+
+    Block:
+      type: object
+      required: [id, pageId, parentId, type, data, version, positionKey, children, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        pageId: { type: string, format: uuid }
+        parentId: { type: string, format: uuid, nullable: true }
+        type: { $ref: '#/components/schemas/BlockType' }
+        data:
+          type: object
+          description: >-
+            Stored data of the block. Posts also hold `authorName` and `createdAt`, images also hold `url`.
+        version: { type: integer, minimum: 1 }
+        positionKey: { type: string, description: Fractional ordering key. Compare byte-wise. }
+        children:
+          type: array
+          description: Child blocks of a toggle, in order. Always empty outside a page tree.
+          items: { $ref: '#/components/schemas/Block' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    DeletedBlock:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        pageId: { type: string, format: uuid }
+        parentId: { type: string, format: uuid, nullable: true }
+        type: { $ref: '#/components/schemas/BlockType' }
+        data: { type: object }
+        version: { type: integer }
+        positionKey: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        deletedAt: { type: string, format: date-time }
+        deletedBy: { type: string, format: uuid, nullable: true }
+        deletionBatchId: { type: string, format: uuid }
+        restorableUntil: { type: string, format: date-time }
+
+    DeleteResult:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        version: { type: integer }
+        deletedAt: { type: string, format: date-time }
+        deletionBatchId: { type: string, format: uuid }
+        deletedCount: { type: integer, description: 'Blocks deleted, descendants included' }
+
+    HistoryEntry:
+      type: object
+      properties:
+        id: { type: string }
+        blockId: { type: string, format: uuid }
+        pageId: { type: string, format: uuid }
+        editorId: { type: string, format: uuid, nullable: true }
+        editorUsername: { type: string }
+        kind: { type: string, enum: [create, update, move, delete, restore] }
+        dataBefore: { nullable: true, description: 'Null for create. For a move: `{ pageId, parentId, positionKey }`.' }
+        dataAfter: { nullable: true, description: Null for delete }
+        versionAfter: { type: integer }
+        createdAt: { type: string, format: date-time }
+
+    Upload:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        url: { type: string, example: /api/uploads/3f2a6c1e-8b7d-4c52-9a41-0d6e5b7f1a90 }
+        contentType: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        sizeBytes: { type: integer }
+        createdAt: { type: string, format: date-time }
+
+    SearchResult:
+      type: object
+      properties:
+        blockId: { type: string, format: uuid }
+        type: { $ref: '#/components/schemas/BlockType' }
+        snippet: { type: string, description: 'Text around the match, with matches wrapped in `[[` and `]]`' }
+        pageId: { type: string, format: uuid }
+        pageTitle: { type: string }

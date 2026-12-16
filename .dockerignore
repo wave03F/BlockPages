@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.kiro
+.pgdata
+.env
+.env.*
+!.env.example
+uploads
+test
+*.out
+*.tmp
+*.log
+Dockerfile
+docker-compose.yml

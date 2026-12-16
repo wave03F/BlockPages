@@ -1,0 +1,26 @@
+# dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# environment files (keep the example)
+.env
+.env.*
+!.env.example
+
+# runtime data
+uploads/
+.pgdata/
+
+# logs and scratch output
+*.log
+*.out
+*.tmp
+*.bak
+
+# editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
