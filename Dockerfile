@@ -25,5 +25,6 @@ RUN mkdir -p /data/uploads && chown -R node:node /data /app
 USER node
 ENV UPLOAD_DIR=/data/uploads
 EXPOSE 3000
-# The compose file overrides the command to run the migrations and the seed first.
-CMD ["node", "dist/server.js"]
+# Migrations, then the idempotent seed, then the server. Hosts such as Render use this default,
+# so no start command has to be typed into a dashboard.
+CMD ["sh", "-c", "node dist/db/migrate.js && node dist/db/seed.js && exec node dist/server.js"]

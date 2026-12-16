@@ -13,8 +13,7 @@ services:
     runtime: docker
     plan: starter
     healthCheckPath: /api/health
-    # Migrations, then the idempotent seed, then the server.
-    dockerCommand: sh -c "node dist/db/migrate.js && node dist/db/seed.js && exec node dist/server.js"
+    # The Dockerfile CMD runs the migrations, the idempotent seed, then the server.
     disk:
       name: uploads
       mountPath: /data/uploads
