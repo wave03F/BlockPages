@@ -19,12 +19,20 @@ export function isStorableText(value: string): boolean {
 }
 
 /**
+ * zod `error` option for a type check: "is required" when the value is missing,
+ * otherwise the given rule. Replaces zod 3's `required_error` / `invalid_type_error`.
+ */
+export function requiredOr(rule: string) {
+  return { error: (issue: { input?: unknown }) => (issue.input === undefined ? 'is required' : rule) };
+}
+
+/**
  * A string schema bounded by code point count. NUL characters and lone
  * surrogates are rejected because PostgreSQL cannot store them faithfully.
  */
 export function boundedText(min: number, max: number, label: string) {
   return z
-    .string({ required_error: 'is required', invalid_type_error: 'must be a string' })
+    .string(requiredOr('must be a string'))
     .refine(isStorableText, { message: 'contains characters that cannot be stored' })
     .refine((value) => charLength(value) >= min, {
       message: min === 1 ? 'must not be empty' : `must be at least ${min} characters`,

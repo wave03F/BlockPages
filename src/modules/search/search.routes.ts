@@ -2,19 +2,19 @@ import { RequestHandler, Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../../lib/asyncHandler';
 import { paginationShape } from '../../lib/pagination';
-import { charLength, isStorableText, isUuid } from '../../lib/text';
+import { charLength, isStorableText, isUuid, requiredOr } from '../../lib/text';
 import { validate } from '../../middleware/validate';
 import { MAX_QUERY_LENGTH, SearchService } from './search.service';
 
 const searchQuerySchema = z.object({
   q: z
-    .string({ required_error: 'is required', invalid_type_error: 'must be a string' })
+    .string(requiredOr('must be a string'))
     .refine(isStorableText, 'contains characters that cannot be searched')
     .transform((value) => value.trim())
     .refine((value) => value.length > 0, 'must not be empty')
     .refine((value) => charLength(value) <= MAX_QUERY_LENGTH, `must be at most ${MAX_QUERY_LENGTH} characters`),
   pageId: z
-    .string({ invalid_type_error: 'must be a valid identifier' })
+    .string({ error: 'must be a valid identifier' })
     .refine(isUuid, 'must be a valid identifier')
     .optional(),
   ...paginationShape,

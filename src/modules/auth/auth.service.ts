@@ -4,7 +4,7 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { Env } from '../../config/env';
 import { Conflict, Forbidden, Unauthorized } from '../../lib/errors';
-import { boundedText, charLength, isStorableText, isUuid } from '../../lib/text';
+import { boundedText, charLength, isStorableText, isUuid, requiredOr } from '../../lib/text';
 import { PublicUser, toPublicUser, UserRow, usersRepo, UsersRepo } from '../users/users.repo';
 
 const MAX_PASSWORD_BYTES = 72; // bcrypt ignores everything past 72 bytes
@@ -12,14 +12,14 @@ const MAX_PASSWORD_BYTES = 72; // bcrypt ignores everything past 72 bytes
 export const usernameSchema = boundedText(4, 20, 'username');
 
 export const emailSchema = z
-  .string({ required_error: 'is required', invalid_type_error: 'must be a string' })
+  .string(requiredOr('must be a string'))
   .max(320, 'must be at most 320 characters')
   .email('must be a valid email address')
   .refine(isStorableText, 'contains characters that cannot be stored')
   .transform((email) => email.toLowerCase());
 
 export const passwordSchema = z
-  .string({ required_error: 'is required', invalid_type_error: 'must be a string' })
+  .string(requiredOr('must be a string'))
   .refine((value) => charLength(value) >= 8, 'must be at least 8 characters')
   .refine(
     (value) => Buffer.byteLength(value, 'utf8') <= MAX_PASSWORD_BYTES,
@@ -35,8 +35,8 @@ export const registerSchema = z.object({
 
 /** Login is lenient on format so a malformed email is just another failed login. */
 export const loginSchema = z.object({
-  email: z.string({ required_error: 'is required', invalid_type_error: 'must be a string' }).max(320),
-  password: z.string({ required_error: 'is required', invalid_type_error: 'must be a string' }).max(1000),
+  email: z.string(requiredOr('must be a string')).max(320, 'must be at most 320 characters'),
+  password: z.string(requiredOr('must be a string')).max(1000, 'must be at most 1000 characters'),
 });
 
 export type RegisterInput = z.infer<typeof registerSchema>;

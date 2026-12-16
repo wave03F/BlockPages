@@ -21,12 +21,13 @@ const envSchema = z.object({
         .filter(Boolean),
     ),
   UPLOAD_DIR: z.string().min(1).default('./uploads'),
-  ENABLE_SSE: booleanString.default('true'),
+  // prefault parses the default string, so it goes through the true/false transform
+  ENABLE_SSE: booleanString.prefault('true'),
   LOGIN_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
   LOG_LEVEL: z
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
     .default('info'),
-  TRUST_PROXY: booleanString.default('false'),
+  TRUST_PROXY: booleanString.prefault('false'),
   /** Interval of the SSE heartbeat comment. Requirement 22.6 allows at most 30 seconds. */
   SSE_HEARTBEAT_MS: z.coerce.number().int().min(10).max(30_000).default(25_000),
 });

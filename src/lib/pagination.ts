@@ -5,17 +5,20 @@ export const MAX_LIMIT = 100;
 
 const positiveInteger = (name: string) =>
   z
-    .string({ invalid_type_error: `${name} must be a positive integer` })
+    .string({ error: `${name} must be a positive integer` })
     .regex(/^[1-9]\d*$/, `${name} must be a positive integer`)
     .transform(Number)
     .refine(Number.isSafeInteger, `${name} must be a positive integer`);
 
-/** Zod shape for `page` and `limit` query parameters. Spread into a query schema. */
+/**
+ * Zod shape for `page` and `limit` query parameters. Spread into a query schema.
+ * `prefault` parses the default string like a client value, so it becomes a number.
+ */
 export const paginationShape = {
-  page: positiveInteger('page').default('1'),
+  page: positiveInteger('page').prefault('1'),
   limit: positiveInteger('limit')
     .refine((limit) => limit <= MAX_LIMIT, `limit must be at most ${MAX_LIMIT}`)
-    .default(String(DEFAULT_LIMIT)),
+    .prefault(String(DEFAULT_LIMIT)),
 };
 
 export interface PageParams {

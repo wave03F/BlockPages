@@ -1,6 +1,6 @@
 import { z, ZodError, ZodTypeAny } from 'zod';
 import { ErrorDetail, ValidationError } from './errors';
-import { boundedText, isUuid } from './text';
+import { boundedText, isUuid, requiredOr } from './text';
 import { thaiSegment } from './thai';
 
 export const BLOCK_TYPES = ['heading', 'text', 'post', 'image', 'checklist', 'toggle'] as const;
@@ -27,12 +27,12 @@ export const LIMITS = {
 
 const LEVEL_RULE = 'must be an integer between 1 and 3';
 const level = z
-  .number({ required_error: 'is required', invalid_type_error: LEVEL_RULE })
+  .number(requiredOr(LEVEL_RULE))
   .int(LEVEL_RULE)
   .min(1, LEVEL_RULE)
   .max(3, LEVEL_RULE);
 
-const flag = z.boolean({ required_error: 'is required', invalid_type_error: 'must be a boolean' });
+const flag = z.boolean(requiredOr('must be a boolean'));
 
 const heading = z.object({ level, text: boundedText(0, LIMITS.headingText, 'text') }).strict();
 
@@ -49,7 +49,7 @@ const post = z
     }),
     body: boundedText(0, LIMITS.postBody, 'body').default(''),
     tags: z
-      .array(boundedText(1, LIMITS.tag, 'tag'), { invalid_type_error: 'must be an array of strings' })
+      .array(boundedText(1, LIMITS.tag, 'tag'), { error: 'must be an array of strings' })
       .max(LIMITS.postTags, `must have at most ${LIMITS.postTags} tags`)
       .default([]),
     authorName: z.unknown().optional(),
@@ -62,7 +62,7 @@ const post = z
 const image = z
   .object({
     imageId: z
-      .string({ required_error: 'is required', invalid_type_error: 'must be a string' })
+      .string(requiredOr('must be a string'))
       .refine(isUuid, { message: 'must be the identifier of an uploaded image' }),
     alt: boundedText(0, LIMITS.imageAlt, 'alt').default(''),
     caption: boundedText(0, LIMITS.imageCaption, 'caption').default(''),
@@ -78,7 +78,7 @@ const checklist = z
         z
           .object({ text: boundedText(0, LIMITS.checklistItemText, 'text'), done: flag })
           .strict(),
-        { required_error: 'is required', invalid_type_error: 'must be an array' },
+        requiredOr('must be an array'),
       )
       .max(LIMITS.checklistItems, `must have at most ${LIMITS.checklistItems} items`),
   })

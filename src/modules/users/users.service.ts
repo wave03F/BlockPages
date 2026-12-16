@@ -11,8 +11,8 @@ export const updateUserSchema = z
   .object({
     username: usernameSchema.optional(),
     email: emailSchema.optional(),
-    role: z.enum(['super_admin', 'general_user'], { errorMap: () => ({ message: 'must be super_admin or general_user' }) }).optional(),
-    status: z.enum(['pending', 'active'], { errorMap: () => ({ message: 'must be pending or active' }) }).optional(),
+    role: z.enum(['super_admin', 'general_user'], { error: 'must be super_admin or general_user' }).optional(),
+    status: z.enum(['pending', 'active'], { error: 'must be pending or active' }).optional(),
   })
   .strict();
 

@@ -10,7 +10,7 @@ import { UpdateUserInput, updateUserSchema, UserService } from './users.service'
 const listQuerySchema = z.object({
   ...paginationShape,
   status: z
-    .enum(['pending', 'active'], { errorMap: () => ({ message: 'must be pending or active' }) })
+    .enum(['pending', 'active'], { error: 'must be pending or active' })
     .optional(),
 });
 

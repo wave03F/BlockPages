@@ -4,13 +4,13 @@ import { asyncHandler } from '../../lib/asyncHandler';
 import { BLOCK_TYPES } from '../../lib/blockSchemas';
 import { PreconditionRequired, ValidationError } from '../../lib/errors';
 import { paginationShape } from '../../lib/pagination';
-import { isUuid } from '../../lib/text';
+import { isUuid, requiredOr } from '../../lib/text';
 import { PagePermission } from '../../middleware/pagePermission';
 import { uuidParams, validate } from '../../middleware/validate';
 import { BlockService } from './blocks.service';
 
 const identifier = z
-  .string({ required_error: 'is required', invalid_type_error: 'must be a string' })
+  .string(requiredOr('must be a string'))
   .refine(isUuid, { message: 'must be a valid identifier' });
 
 export const placementSchema = z.discriminatedUnion(
@@ -20,19 +20,17 @@ export const placementSchema = z.discriminatedUnion(
     z.object({ type: z.literal('after'), referenceBlockId: identifier }).strict(),
     z.object({ type: z.literal('inside'), referenceBlockId: identifier }).strict(),
   ],
-  { errorMap: () => ({ message: 'must be an object with type top, after or inside' }) },
+  { error: 'must be an object with type top, after or inside' },
 );
 
 const version = z
-  .number({ required_error: 'is required', invalid_type_error: 'must be a positive integer' })
+  .number(requiredOr('must be a positive integer'))
   .int('must be a positive integer')
   .min(1, 'must be a positive integer');
 
 const createSchema = z
   .object({
-    type: z.enum(BLOCK_TYPES, {
-      errorMap: () => ({ message: `must be one of ${BLOCK_TYPES.join(', ')}` }),
-    }),
+    type: z.enum(BLOCK_TYPES, { error: `must be one of ${BLOCK_TYPES.join(', ')}` }),
     data: z.unknown(),
     placement: placementSchema.optional(),
   })

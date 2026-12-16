@@ -2,7 +2,7 @@ import { RequestHandler, Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../../lib/asyncHandler';
 import { paginationShape } from '../../lib/pagination';
-import { boundedText } from '../../lib/text';
+import { boundedText, requiredOr } from '../../lib/text';
 import { PagePermission } from '../../middleware/pagePermission';
 import { uuidParams, validate } from '../../middleware/validate';
 import { PageService } from './pages.service';
@@ -12,15 +12,10 @@ export const titleSchema = boundedText(1, 200, 'title');
 const titleBodySchema = z.object({ title: titleSchema });
 const listQuerySchema = z.object(paginationShape);
 const shareSchema = z.object({
-  role: z.enum(['editor', 'viewer'], {
-    errorMap: () => ({ message: 'must be editor or viewer' }),
-  }),
+  role: z.enum(['editor', 'viewer'], { error: 'must be editor or viewer' }),
 });
 const publishSchema = z.object({
-  published: z.boolean({
-    required_error: 'is required',
-    invalid_type_error: 'must be a boolean',
-  }),
+  published: z.boolean(requiredOr('must be a boolean')),
 });
 
 export function createPagesRouter(
