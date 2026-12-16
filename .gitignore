@@ -9,9 +9,9 @@ coverage/
 .env.*
 !.env.example
 
-# runtime data
-uploads/
-.pgdata/
+# runtime data (anchored to the repo root so src/modules/uploads stays tracked)
+/uploads/
+/.pgdata/
 
 # logs and scratch output
 *.log
